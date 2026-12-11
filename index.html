@@ -142,10 +142,10 @@
     function update() {
       if (gameState.status !== 'PLAYING') return;
 
-      if (left.up && left.y > 0) left.y -= PADDLE_SPEED;
-      if (left.down && left.y + PADDLE_H < HEIGHT) left.y += PADDLE_SPEED;
-      if (right.up && right.y > 0) right.y -= PADDLE_SPEED;
-      if (right.down && right.y + PADDLE_H < HEIGHT) right.y += PADDLE_SPEED;
+      if (left.up) left.y = Math.max(0, left.y - PADDLE_SPEED);
+      if (left.down) left.y = Math.min(HEIGHT - PADDLE_H, left.y + PADDLE_SPEED);
+      if (right.up) right.y = Math.max(0, right.y - PADDLE_SPEED);
+      if (right.down) right.y = Math.min(HEIGHT - PADDLE_H, right.y + PADDLE_SPEED);
 
       ball.x += ball.dx;
       ball.y += ball.dy;
