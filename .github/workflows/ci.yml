@@ -18,6 +18,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run behaviour tests (headless game simulation)
+        run: node test/pong.test.js
+
       - name: Run Integrity Smoke Check
         run: |
           if [ ! -f index.html ]; then
