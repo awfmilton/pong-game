@@ -2,8 +2,9 @@
 //
 // Extracts the inline <script> from index.html and runs it in a vm sandbox with
 // stubbed document/window/requestAnimationFrame, then drives it with synthetic key
-// events. This exists because grepping index.html for marker strings cannot catch a
-// positional bug -- that is how the paddles once escaped the court by 5px (c788043).
+// and pointer events. This exists because grepping index.html for marker strings
+// cannot catch positional or physics bugs -- that is how the paddles once escaped
+// the court by 5px (c788043).
 //
 //   node test/pong.test.js                             # test the working tree
 //   PONG_HTML=/tmp/live.html node test/pong.test.js    # test a deployed copy
@@ -22,14 +23,23 @@ function makeGame(seed) {
     set(_, p, v) { draws.push(['set:' + String(p), v]); return true; }
   });
   const listeners = {};
+  const canvasListeners = {};
   let rafCb = null;
   let s = seed || 1;
   const rand = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
 
+  const canvasStub = {
+    width: 800,
+    height: 500,
+    getContext: () => ctx,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 500 }),
+    addEventListener: (t, fn) => { (canvasListeners[t] = canvasListeners[t] || []).push(fn); }
+  };
+
   const sandbox = {
     console,
     Math: Object.assign(Object.create(Math), { random: rand }),
-    document: { getElementById: () => ({ width: 800, height: 500, getContext: () => ctx }) },
+    document: { getElementById: () => canvasStub },
     window: { addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); } },
     requestAnimationFrame: (cb) => { rafCb = cb; return 1; }
   };
@@ -37,20 +47,23 @@ function makeGame(seed) {
   vm.createContext(sandbox);
   vm.runInContext(
     src + '\n;globalThis.__t={gameState,left,right,ball,update,render,resetGame,resetBall,loop,' +
-    'C:{WIDTH,HEIGHT,PADDLE_W,PADDLE_H,PADDLE_SPEED,BALL_R,BALL_SPEED,WINNING_SCORE,MAX_BALL_SPEED}};',
+    'C:{WIDTH,HEIGHT,PADDLE_W,PADDLE_H,PADDLE_SPEED,BALL_R,BALL_SPEED,WINNING_SCORE,MAX_BALL_SPEED,MAX_BOUNCE_ANGLE}};',
     sandbox
   );
   const t = sandbox.__t;
-  const fire = (type, key) => {
+  const fire = (type, key, opts) => {
     let prevented = false;
-    const ev = { key, repeat: false, preventDefault: () => { prevented = true; } };
+    const ev = Object.assign({ key, repeat: false, preventDefault: () => { prevented = true; } }, opts);
     (listeners[type] || []).forEach(fn => fn(ev));
     return prevented;
   };
+  const fireCanvas = (type, ev) => {
+    (canvasListeners[type] || []).forEach(fn => fn(ev));
+  };
   return Object.assign({}, t, {
-    draws, fire,
+    draws, fire, fireCanvas,
     rafPending: () => rafCb !== null,
-    runFrame: () => { rafCb = null; t.loop(); }
+    runFrame: (ts) => { rafCb = null; t.loop(ts); }
   });
 }
 
@@ -107,8 +120,8 @@ check('paddles clamp at top and bottom edges', () => {
   ok(g.left.y + g.C.PADDLE_H <= g.C.HEIGHT, 'left paddle escaped bottom: y=' + g.left.y);
 });
 
-// 5. SPACE pauses and freezes the simulation
-check('SPACE pauses (ball frozen) and unpauses', () => {
+// 5. SPACE pauses and freezes the simulation; ENTER restarts from PAUSED
+check('SPACE pauses (ball frozen) and unpauses, ENTER restarts from PAUSED', () => {
   const g = makeGame();
   g.fire('keydown', 'Enter');
   g.fire('keydown', ' ');
@@ -121,6 +134,12 @@ check('SPACE pauses (ball frozen) and unpauses', () => {
   eq(g.gameState.status, 'PLAYING', 'status after unpause');
   g.update();
   ok(g.ball.x !== x, 'ball did not resume moving');
+  g.left.score = 3;
+  g.fire('keydown', ' ');
+  eq(g.gameState.status, 'PAUSED', 'status before restart');
+  g.fire('keydown', 'Enter');
+  eq(g.gameState.status, 'PLAYING', 'status after restart from PAUSED');
+  eq(g.left.score, 0, 'score reset after restart from PAUSED');
 });
 
 // 6. walls reflect the ball
@@ -162,8 +181,27 @@ check('right paddle deflects ball and increases speed', () => {
   ok(g.ball.speed > g.C.BALL_SPEED, 'speed did not increase: ' + g.ball.speed);
 });
 
-// 8. angle depends on where it hits the paddle
-check('hit position controls deflection angle', () => {
+// 7b. max-speed ball does not tunnel through either paddle
+check('max-speed ball does not tunnel through paddles', () => {
+  const g = makeGame();
+  g.fire('keydown', 'Enter');
+  g.left.y = 200;
+  g.ball.y = 245; g.ball.dy = 0;
+  g.ball.x = g.left.x + g.C.PADDLE_W + g.C.BALL_R + 1;
+  g.ball.dx = -g.C.MAX_BALL_SPEED; g.ball.speed = g.C.MAX_BALL_SPEED;
+  g.update();
+  ok(g.ball.dx > 0, 'max-speed ball tunneled through left paddle: x=' + g.ball.x);
+
+  g.right.y = 200;
+  g.ball.y = 245; g.ball.dy = 0;
+  g.ball.x = g.right.x - g.C.BALL_R - 1;
+  g.ball.dx = g.C.MAX_BALL_SPEED; g.ball.speed = g.C.MAX_BALL_SPEED;
+  g.update();
+  ok(g.ball.dx < 0, 'max-speed ball tunneled through right paddle: x=' + g.ball.x);
+});
+
+// 8. angle depends on where it hits the paddle and is clamped to MAX_BOUNCE_ANGLE
+check('hit position controls deflection angle and clamps to MAX_BOUNCE_ANGLE', () => {
   const mk = (relY) => {
     const g = makeGame();
     g.fire('keydown', 'Enter');
@@ -172,12 +210,14 @@ check('hit position controls deflection angle', () => {
     g.ball.x = g.left.x + g.C.PADDLE_W + g.C.BALL_R + 2;
     g.ball.dx = -6; g.ball.speed = g.C.BALL_SPEED;
     g.update();
-    return g.ball.dy;
+    return { dx: g.ball.dx, dy: g.ball.dy, maxAngle: g.C.MAX_BOUNCE_ANGLE };
   };
-  const top = mk(8), mid = mk(45), bot = mk(82);
-  ok(top < 0, 'top-edge hit should angle upward, dy=' + top);
-  ok(Math.abs(mid) < 0.6, 'centre hit should be near-flat, dy=' + mid);
-  ok(bot > 0, 'bottom-edge hit should angle downward, dy=' + bot);
+  const top = mk(8), mid = mk(45), bot = mk(82), extreme = mk(96);
+  ok(top.dy < 0, 'top-edge hit should angle upward, dy=' + top.dy);
+  ok(Math.abs(mid.dy) < 0.6, 'centre hit should be near-flat, dy=' + mid.dy);
+  ok(bot.dy > 0, 'bottom-edge hit should angle downward, dy=' + bot.dy);
+  const angle = Math.abs(Math.atan2(extreme.dy, extreme.dx));
+  ok(angle <= extreme.maxAngle + 1e-9, 'bounce angle exceeded MAX_BOUNCE_ANGLE: ' + angle);
 });
 
 // 9. ball speed is capped
@@ -239,24 +279,57 @@ check('render() draws court, paddles, ball, scores and MENU overlay', () => {
   ok(text.indexOf('PONG') !== -1, 'MENU overlay missing, drew: ' + text.join('|'));
 });
 
-// 13. arrow keys / space must not scroll the page
-check('SPACE and arrow keys call preventDefault', () => {
+// 13. arrow keys / space must not scroll the page (including held repeats)
+check('SPACE and arrow keys call preventDefault including on key repeat', () => {
   const g = makeGame();
   ok(g.fire('keydown', ' '), 'SPACE not prevented');
   ok(g.fire('keydown', 'ArrowUp'), 'ArrowUp not prevented');
   ok(g.fire('keydown', 'ArrowDown'), 'ArrowDown not prevented');
+  ok(g.fire('keydown', 'ArrowUp', { repeat: true }), 'repeated ArrowUp not prevented');
+  ok(g.fire('keydown', ' ', { repeat: true }), 'repeated SPACE not prevented');
   ok(!g.fire('keydown', 'w'), 'W should not be prevented');
 });
 
-// 14. full game played out by perfect-tracking paddles
+// 13b. window blur clears held keys and pauses
+check('window blur clears held movement keys and pauses active game', () => {
+  const g = makeGame();
+  g.fire('keydown', 'Enter');
+  g.fire('keydown', 'w');
+  g.fire('keydown', 'ArrowDown');
+  g.fire('blur');
+  eq(g.left.up, false, 'left.up not cleared on blur');
+  eq(g.right.down, false, 'right.down not cleared on blur');
+  eq(g.gameState.status, 'PAUSED', 'game not paused on blur');
+});
+
+// 13c. pointer / touch controls
+check('pointer events start from MENU and drag paddles within bounds', () => {
+  const g = makeGame();
+  g.fireCanvas('pointerdown', { pointerId: 1, clientX: 400, clientY: 250 });
+  eq(g.gameState.status, 'PLAYING', 'pointerdown did not start game from MENU');
+  g.fireCanvas('pointerdown', { pointerId: 2, clientX: 100, clientY: 100 });
+  eq(g.left.y, 100 - g.C.PADDLE_H / 2, 'left paddle did not move to pointer');
+  g.fireCanvas('pointermove', { pointerId: 2, clientX: 100, clientY: -50 });
+  eq(g.left.y, 0, 'left paddle not clamped at top via pointer');
+  g.fireCanvas('pointerdown', { pointerId: 3, clientX: 700, clientY: 600 });
+  eq(g.right.y, g.C.HEIGHT - g.C.PADDLE_H, 'right paddle not clamped at bottom via pointer');
+  g.fireCanvas('pointerup', { pointerId: 2 });
+  g.fireCanvas('pointerup', { pointerId: 3 });
+});
+
+// 14. full game played out by tracking paddles reaches a winner
 check('full auto-played game reaches a winner with ball always in bounds', () => {
   const g = makeGame(7);
   g.fire('keydown', 'Enter');
   let frames = 0;
   while (g.gameState.status === 'PLAYING' && frames < 500000) {
-    for (const p of [g.left, g.right]) {
-      const target = g.ball.y - g.C.PADDLE_H / 2;
-      const d = Math.max(-g.C.PADDLE_SPEED, Math.min(g.C.PADDLE_SPEED, target - p.y));
+    // Aim slightly off-center to generate angled rallies; left tracks slightly slower
+    const speeds = [g.C.PADDLE_SPEED * 0.75, g.C.PADDLE_SPEED];
+    const paddles = [g.left, g.right];
+    for (let i = 0; i < 2; i++) {
+      const p = paddles[i];
+      const target = g.ball.y - g.C.PADDLE_H / 2 + (i === 0 ? 18 : -18);
+      const d = Math.max(-speeds[i], Math.min(speeds[i], target - p.y));
       p.y = Math.max(0, Math.min(g.C.HEIGHT - g.C.PADDLE_H, p.y + d));
     }
     g.update();
@@ -271,13 +344,34 @@ check('full auto-played game reaches a winner with ball always in bounds', () =>
               ', winner ' + g.gameState.winner + ')');
 });
 
-// 15. the loop actually re-arms itself each frame
-check('game loop re-arms requestAnimationFrame every frame', () => {
+// 15. the loop re-arms itself and skips redundant redraws while idle
+check('game loop re-arms rAF every frame and avoids idle redraws', () => {
   const g = makeGame();
-  for (let i = 0; i < 5; i++) {
-    g.runFrame();
+  g.draws.length = 0;
+  g.runFrame(0);
+  ok(g.rafPending(), 'loop stopped re-arming at initial frame');
+  ok(g.draws.length > 0, 'initial MENU frame was not drawn');
+  g.draws.length = 0;
+  for (let i = 1; i <= 5; i++) {
+    g.runFrame(i * 16.67);
     ok(g.rafPending(), 'loop stopped re-arming at frame ' + i);
   }
+  eq(g.draws.length, 0, 'idle MENU frames should not redraw canvas');
+});
+
+// 16. fixed-timestep loop is frame-rate independent (120Hz vs 30Hz)
+check('fixed-timestep loop advances identically at 120Hz and 30Hz', () => {
+  const runAtHz = (hz) => {
+    const g = makeGame(42);
+    g.fire('keydown', 'Enter');
+    g.ball.x = 400; g.ball.y = 250; g.ball.dx = 6; g.ball.dy = 0;
+    const step = 1000 / hz;
+    for (let i = 0; i <= hz; i++) g.runFrame(i * step); // 1 second
+    return g.ball.x;
+  };
+  const x120 = runAtHz(120);
+  const x30 = runAtHz(30);
+  ok(Math.abs(x120 - x30) <= 6.01, '120Hz (' + x120 + ') vs 30Hz (' + x30 + ') diverged');
 });
 
 for (const r of results) {
